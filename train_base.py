@@ -4,6 +4,8 @@ import sys
 from shutil import move
 from datetime import datetime
 from contextlib import nullcontext
+import random
+import numpy as np
 
 import torch
 import torch.nn as nn
@@ -12,10 +14,10 @@ from torch.utils.data import DataLoader
 # tensorboard
 from torch.utils.tensorboard import SummaryWriter
 
+from config import get_config
 from models.mvssnet import get_mvss
 from models.upernet import EncoderDecoder
 from datasets.dataset import *
-from utils.state import State
 from utils.losses import *
 
 # for dice loss
@@ -55,13 +57,13 @@ def parse_args():
     parser.add_argument("--id", type=int, help="unique ID from Slurm")
     parser.add_argument("--run_name", type=str, default="MVSS-Net", help="run name")
 
+    parser.add_argument("--seed", type=int, default=3721, help="seed")
+
     ## multiprocessing
     parser.add_argument('--dist_backend', default='nccl', choices=['gloo', 'nccl'], help='multiprocessing backend')
     parser.add_argument('--master_addr', type=str, default="127.0.0.1", help='address')
     parser.add_argument('--master_port', type=int, default=3721, help='address')
     parser.add_argument('--local_rank', default=0, type=int, help='local rank')
-
-    parser.add_argument('--state_epoch', default=1, type=int, help='number of epochs to save state')
     
     ## dataset
     parser.add_argument("--paths_file", type=str, default="/dataset/files.txt", help="path to the file with input paths") # each line of this file should contain "/path/to/image.ext /path/to/mask.ext /path/to/edge.ext 1 (for fake)/0 (for real)"; for real image.ext, set /path/to/mask.ext and /path/to/edge.ext as a string None
@@ -78,6 +80,10 @@ def parse_args():
 
     ## model
     parser.add_argument('--model', default='ours', choices=['mvssnet', 'upernet', 'ours'], help='model selection')
+
+    parser.add_argument('--vssd_size', choices=['micro', 'tiny', 'small', 'base'], help='model selection')
+    parser.add_argument('--vssd_config', type=str, help='config for VSSD')
+    parser.add_argument('--vssd_ckpt', type=str, help='ckpt for VSSD')
 
     parser.add_argument('--load_path', type=str, help='pretrained model or checkpoint for continued training')
 
@@ -99,13 +105,16 @@ def parse_args():
     
     parser.add_argument("--n_early", type=int, default=10, help="number of epochs for early stopping")
 
+    parser.add_argument("--cond_state", type=str, help="state file for continued training")
+
     ## losses
     parser.add_argument("--lambda_seg", type=float, default=0.16, help="pixel-scale loss weight (alpha)")
     parser.add_argument("--lambda_clf", type=float, default=0.04, help="image-scale loss weight (beta)")
+    parser.add_argument("--lambda_graph_con", type=float, default=0.001, help="image-GNN contrastive loss weight")
 
     ## log
+    parser.add_argument('--save_dir', type=str, default='.', help='dir to save checkpoints and logs')
     parser.add_argument("--log_interval", type=int, default=0, help="interval between saving image samples")
-    parser.add_argument("--checkpoint_interval", type=int, default=0, help="batch interval between model checkpoints")
     
     args = parser.parse_args()
 
@@ -115,16 +124,33 @@ def init_env(args, local_rank, global_rank):
     # for debug only
     #torch.autograd.set_detect_anomaly(True)
 
+    torch.cuda.set_device(local_rank)
+
+    args, checkpoint_dir = init_env_multi(args, global_rank)
+
+    return args, checkpoint_dir
+
+def init_env_multi(args, global_rank):
+    setup_for_distributed(global_rank == 0)
+
     if (args.id is None):
         args.id = datetime.now().strftime("%Y%m%d%H%M%S")
 
-    torch.cuda.set_device(local_rank)
-    setup_for_distributed(global_rank == 0)
+    # set random number
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    torch.cuda.manual_seed_all(args.seed)
+
+    # checkpoint dir
+    checkpoint_dir = args.save_dir + "/checkpoints/" + str(args.id) + "_" + args.run_name
+    if global_rank == 0:
+        os.makedirs(checkpoint_dir, exist_ok=True)
 
     # finalizing args, print here
     print(args)
 
-    return args
+    return args, checkpoint_dir
 
 def init_models(args):
     if (args.model == 'mvssnet'):
@@ -135,22 +161,24 @@ def init_models(args):
                             n_input=args.channels,
                             ).cuda()
     elif (args.model == 'upernet'):
-        model = EncoderDecoder(n_classes=1, img_size=args.image_size, bayar=False).cuda()
+        model = EncoderDecoder(n_classes=1, img_size=args.image_size, bayar=False, model_size=args.vssd_size, config=get_config(args.vssd_config), ckpt=args.vssd_ckpt).cuda()
     elif (args.model == 'ours'):
-        model = EncoderDecoder(n_classes=1, img_size=args.image_size, bayar=True).cuda()
+        model = EncoderDecoder(n_classes=1, img_size=args.image_size, bayar=True, model_size=args.vssd_size, config=get_config(args.vssd_config), ckpt=args.vssd_ckpt).cuda()
     else:
         print("Unrecognized model %s" % args.model)
 
+    print(model)
+
     return model
 
-def init_dataset(args, state, global_rank, world_size, val = False):
+def init_dataset(args, global_rank, world_size, val = False):
     # return None if no validation set provided
-    if (val and state.val_paths_file is None):
+    if (val and args.val_paths_file is None):
         print('No val set!')
         return None, None
     
     dataset = FakeDataset(global_rank,
-                              (state.paths_file if not val else state.val_paths_file),
+                              (args.paths_file if not val else args.val_paths_file),
                               args.image_size,
                               args.id,
                               (args.n_c_samples if not val else args.val_n_c_samples),
@@ -222,18 +250,34 @@ def load_dicts(args,
     return model
 
 # for saving checkpoints
-def save_checkpoints(checkpoint_dir, id, epoch, step, get_module,
+def save_checkpoints(args, checkpoint_dir, id, epoch, save_best, last_best, get_module,
                     model):
     if (get_module):
         net = model.module
     else:
         net = model
 
+    # always remove save last and remove previous
     torch.save(net.state_dict(),
-                os.path.join(checkpoint_dir, str(id) + "_" + str(epoch) + '_' + str(step) + '.pth'))
+                os.path.join(checkpoint_dir, str(id) + "_last_" + str(epoch) + '.pth'))
+
+    last_pth = os.path.join(checkpoint_dir, str(id) + "_last_" + str(epoch - 1) + '.pth')
+    if (os.path.exists(last_pth)):
+        os.remove(last_pth)
+
+    # save best
+    if (save_best):
+        torch.save(net.state_dict(),
+                os.path.join(checkpoint_dir, str(id) + "_best_" + str(epoch) + '.pth'))
+
+        # last_best_pth = os.path.join(checkpoint_dir, str(id) + "_best_" + str(last_best) + '.pth')
+        # if (os.path.exists(last_best_pth)):
+        #     os.remove(last_best_pth)
 
 # a single step of prediction and loss calculation (same for both training and validating)
-def predict_loss(args, data, model,
+def predict_loss(args,
+                 is_train,
+                 data, model,
                  criterion_BCE,
                  gmp):
     # load data
@@ -254,7 +298,7 @@ def predict_loss(args, data, model,
         out_labels = gmp(out_masks).squeeze()
 
     elif (args.model == 'upernet' or args.model == 'ours'):
-        out_labels, out_masks = model(in_imgs)
+        out_labels, out_masks, loss_graph = model(in_imgs, in_masks if is_train else None)
         out_labels = torch.reshape(out_labels, in_labels.shape)
 
         out_masks = torch.sigmoid(out_masks)
@@ -281,10 +325,21 @@ def predict_loss(args, data, model,
     weighted_loss_seg = alpha * loss_seg
     weighted_loss_clf = beta * loss_clf
     weighted_loss_edg = (1.0 - alpha - beta) * loss_edg
-    
-    loss = weighted_loss_seg + weighted_loss_clf + weighted_loss_edg
 
-    return loss, weighted_loss_seg, weighted_loss_clf, weighted_loss_edg, in_imgs, in_masks, in_edges, out_masks, out_edges
+    # GNN contrastive loss
+    weighted_loss_graph_con = args.lambda_graph_con * loss_graph
+    
+    loss = weighted_loss_seg + weighted_loss_clf + weighted_loss_edg + weighted_loss_graph_con
+
+    return loss, weighted_loss_seg, weighted_loss_clf, weighted_loss_edg, weighted_loss_graph_con, in_imgs, in_masks, in_edges, out_masks, out_edges
+
+def reset_optim_lr(optimizer, lr, world_size):
+    local_lr = lr / world_size
+
+    for g in optimizer.param_groups:
+        g['lr'] = local_lr
+
+    return optimizer
 
 def init_early_stopping():
     best_val_loss = float('inf')
@@ -293,55 +348,46 @@ def init_early_stopping():
 
     return best_val_loss, n_last_epochs, early_stopping
 
-# elastic
-def load_state(args, global_rank,
-               model,
-               optimizer,
-               lr_scheduler):
-    # checkpoint dir
-    checkpoint_dir = "checkpoints/" + str(args.id) + "_" + args.run_name
-    if global_rank == 0:
-        os.makedirs(checkpoint_dir, exist_ok=True)
-
-    state = State(args.cond_epoch,
-                  args.paths_file, args.val_paths_file,
-                  model,
-                  optimizer,
-                  lr_scheduler)
-
-    state_file = os.path.join(checkpoint_dir, 'state.sta')
-    if (os.path.isfile(state_file)):
-        print('Load state from {}'.format(state_file))
-
-        state.load(state_file, global_rank)
+def save_state(checkpoint_dir, id, epoch, last_best,
+                optimizer, lr_scheduler,
+                best_val_loss):
     
-    return state, checkpoint_dir
+    state = {'optimizer': optimizer.state_dict(), 'lr_scheduler': lr_scheduler.state_dict(),
+             'best_val_loss': best_val_loss}
 
-def save_state(checkpoint_dir, state):
-    # save to tmp, then commit by moving the file in case the job gets interrupted while writing the checkpoint
-    state_file = os.path.join(checkpoint_dir, 'state.sta')
-    tmp_file = state_file + '.tmp'
-    
-    torch.save(state.capture_snapshot(), tmp_file)
-    move(tmp_file, state_file)
+    save_best_pth = os.path.join(checkpoint_dir, str(id) + "_best_" + str(epoch) + '_state.pth')
+    torch.save(state, save_best_pth)
 
-    print('State saved for (next) epoch {} in {}'.format(state.epoch, state_file))
+    last_best_pth = os.path.join(checkpoint_dir, str(id) + "_best_" + str(last_best) + '_state.pth')
+    if (os.path.exists(last_best_pth)):
+        os.remove(last_best_pth)
+
+    print('State saved to %s with best val loss %.3e.' % (save_best_pth, best_val_loss))
 
 def train(args, global_rank, world_size, sync, get_module,
-            state, checkpoint_dir,
+            checkpoint_dir,
             model,
             train_sampler, dataloader, val_sampler, val_dataloader,
             optimizer,
-            lr_scheduler):
+            lr_scheduler,
+            prev_best_val_loss):
     # Losses that are built-in in PyTorch
     criterion_BCE = nn.BCEWithLogitsLoss().cuda()
     # tensorboard
     if global_rank == 0:
-        os.makedirs("logs", exist_ok=True)
-        writer = SummaryWriter("logs/" + str(args.id) + "_" + args.run_name)
+        os.makedirs(args.save_dir + "/logs/", exist_ok=True)
+        writer = SummaryWriter(args.save_dir + "/logs/" + str(args.id) + "_" + args.run_name)
 
     # for early stopping
     best_val_loss, n_last_epochs, early_stopping = init_early_stopping()
+
+    last_best = -1
+    new_best = -1
+
+    if (prev_best_val_loss is not None):
+        best_val_loss = prev_best_val_loss
+
+        print("Best val loss set to %.3e" % (prev_best_val_loss))
 
     # for mixed precision training
     scaler = torch.cuda.amp.GradScaler()
@@ -349,7 +395,7 @@ def train(args, global_rank, world_size, sync, get_module,
     # GMP layer
     gmp = nn.MaxPool2d(args.image_size)
 
-    start_epoch = state.epoch
+    start_epoch = args.cond_epoch
     for epoch in range(start_epoch, args.n_epochs):
 
         train_sampler.set_epoch(epoch)
@@ -360,6 +406,7 @@ def train(args, global_rank, world_size, sync, get_module,
         epoch_total_seg = 0
         epoch_total_clf = 0
         epoch_total_edg = 0
+        epoch_total_graph_con = 0
 
         epoch_total_model = 0
 
@@ -377,8 +424,8 @@ def train(args, global_rank, world_size, sync, get_module,
                 if (sync): optimizer.synchronize()
                 optimizer.zero_grad()
 
-                with torch.cuda.amp.autocast():
-                    loss, loss_seg, loss_clf, loss_edg, in_imgs, in_masks, in_edges, out_masks, out_edges = predict_loss(args, data, model, criterion_BCE, gmp)
+                with torch.amp.autocast('cuda'):
+                    loss, loss_seg, loss_clf, loss_edg, loss_graph_con, in_imgs, in_masks, in_edges, out_masks, out_edges = predict_loss(args, True, data, model, criterion_BCE, gmp)
 
                 # backward prop
                 scaler.scale(loss).backward()
@@ -386,10 +433,18 @@ def train(args, global_rank, world_size, sync, get_module,
                 scaler.update()
 
                 # log losses for epoch
-                epoch_total_seg += loss_seg
-                epoch_total_clf += loss_clf
-                epoch_total_edg += loss_edg
-                epoch_total_model += loss
+                epoch_total_seg += loss_seg.item()
+                epoch_total_clf += loss_clf.item()
+                epoch_total_edg += loss_edg.item() if torch.is_tensor(loss_edg) else loss_edg
+                epoch_total_graph_con += loss_graph_con.item()
+                epoch_total_model += loss.item()
+
+                # extract values
+                loss_i = loss.item()
+                loss_seg_i = loss_seg.item()
+                loss_edg_i = loss_edg.item() if torch.is_tensor(loss_edg) else loss_edg
+                loss_clf_i = loss_clf.item()
+                loss_graph_con_i = loss_graph_con.item()
                 
                 # --------------
                 #  Log Progress (for certain steps)
@@ -397,16 +452,18 @@ def train(args, global_rank, world_size, sync, get_module,
                 if args.log_interval != 0 and step % args.log_interval == 0 and global_rank == 0:
                     print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}]"
                           f"[Epoch {epoch}, Batch {step}/{len(dataloader) - 1}]"
-                          f"[Loss {loss:.3e}]"
-                          f"[Pixel-scale Loss {loss_seg:.3e}]"
-                          f"[Edge Loss {loss_edg:.3e}]"
-                          f"[Image-scale Loss {loss_clf:.3e}]")
+                          f"[Loss {loss_i:.3e}]"
+                          f"[Pixel-scale Loss {loss_seg_i:.3e}]"
+                          f"[Edge Loss {loss_edg_i:.3e}]"
+                          f"[Image-scale Loss {loss_clf_i:.3e}]"
+                          f"[Graph Con Loss {loss_graph_con_i:.3e}]")
 
                     writer.add_scalar("LearningRate", optimizer.param_groups[0]['lr'], curr_steps)
-                    writer.add_scalar("Loss/Loss", loss, curr_steps)
-                    writer.add_scalar("Loss/Pixel-scale", loss_seg, curr_steps)
-                    writer.add_scalar("Loss/Edge", loss_edg, curr_steps)
-                    writer.add_scalar("Loss/Image-scale", loss_clf, curr_steps)
+                    writer.add_scalar("Loss/Loss", loss_i, curr_steps)
+                    writer.add_scalar("Loss/Pixel-scale", loss_seg_i, curr_steps)
+                    writer.add_scalar("Loss/Edge", loss_edg_i, curr_steps)
+                    writer.add_scalar("Loss/Image-scale", loss_clf_i, curr_steps)
+                    writer.add_scalar("Loss/Graph", loss_graph_con_i, curr_steps)
 
                     writer.add_images('Input Img', in_imgs, curr_steps)
 
@@ -414,11 +471,6 @@ def train(args, global_rank, world_size, sync, get_module,
                     writer.add_images('Output Mask', out_masks, curr_steps)
                     writer.add_images('Input Edge', in_edges, curr_steps)
                     writer.add_images('Output Edge', out_edges, curr_steps)
-
-                # save model parameters
-                if args.checkpoint_interval != 0 and step % args.checkpoint_interval == 0 and global_rank == 0:
-                    save_checkpoints(checkpoint_dir, args.id, epoch, step, get_module,
-                                    model)
 
         # ------------------
         #  Validation
@@ -431,7 +483,7 @@ def train(args, global_rank, world_size, sync, get_module,
 
             for step, data in enumerate(val_dataloader):
                 with torch.no_grad():
-                    loss, _, _, _, _, _, _, _, _ = predict_loss(args, data, model, criterion_BCE, gmp)
+                    loss, _, _, _, loss_graph_con, _, _, _, _, _ = predict_loss(args, False, data, model, criterion_BCE, gmp)
 
                     epoch_val_loss += loss.item()
 
@@ -439,11 +491,15 @@ def train(args, global_rank, world_size, sync, get_module,
             if epoch_val_loss <= best_val_loss:
                 best_val_loss = epoch_val_loss
                 n_last_epochs = 0
+
+                new_best = epoch
             else:
                 n_last_epochs += 1
 
                 if (n_last_epochs > args.n_early):
                     early_stopping = True
+        else:
+            new_best = epoch
 
         # ------------------
         #  Step
@@ -467,6 +523,7 @@ def train(args, global_rank, world_size, sync, get_module,
             epoch_avg_seg = epoch_total_seg / len(dataloader)
             epoch_avg_edg = epoch_total_edg / len(dataloader)
             epoch_avg_clf = epoch_total_clf / len(dataloader)
+            epoch_avg_graph_con = epoch_total_graph_con / len(dataloader)
             epoch_avg_model = epoch_total_model / len(dataloader)
 
             if (val_dataloader):
@@ -485,6 +542,7 @@ def train(args, global_rank, world_size, sync, get_module,
                   f"[Pixel-scale Loss {epoch_avg_seg:.3e}]"
                   f"[Edge Loss {epoch_avg_edg:.3e}]"
                   f"[Image-scale Loss {epoch_avg_clf:.3e}]"
+                  f"[Graph Con Loss {epoch_avg_graph_con:.3e}]"
                   f"[Val Loss {epoch_val_loss_avg:.3e} (Best {best_val_loss_avg:.3e} @{n_last_epochs:d})]"
                   f"[LR {global_lr:.3e}]")
 
@@ -493,6 +551,7 @@ def train(args, global_rank, world_size, sync, get_module,
             writer.add_scalar("Epoch Loss/Pixel-scale", epoch_avg_seg, epoch)
             writer.add_scalar("Epoch Loss/Edge", epoch_avg_edg, epoch)
             writer.add_scalar("Epoch Loss/Image-scale", epoch_avg_clf, epoch)
+            writer.add_scalar("Epoch Loss/Graph", epoch_avg_graph_con, epoch)
             writer.add_scalar("Epoch Loss/Val", epoch_val_loss_avg, epoch)
 
             writer.add_images('Epoch Input Img', in_imgs, epoch)
@@ -504,10 +563,21 @@ def train(args, global_rank, world_size, sync, get_module,
 
             # save model parameters
             if global_rank == 0:
-                save_checkpoints(checkpoint_dir, args.id, epoch, 'end', # set step to a string 'end'
+                save_checkpoints(args, checkpoint_dir, args.id, epoch,
+                                 new_best == epoch, last_best,
                                  get_module,
                                  model)
 
+            # save lr and best val loss
+            if global_rank == 0 and new_best == epoch:
+                save_state(checkpoint_dir, args.id, epoch, last_best,
+                 optimizer, lr_scheduler,
+                 best_val_loss)
+
+            # update last best to new best
+            if global_rank == 0 and new_best == epoch:
+                last_best = new_best
+                    
         # reset early stopping when learning rate changed
         lr_after_step = optimizer.param_groups[0]['lr']
         if (lr_after_step != lr_before_step):
@@ -519,11 +589,6 @@ def train(args, global_rank, world_size, sync, get_module,
         if (early_stopping):
             print('Early stopping')
             break
-
-        # save state for next epoch
-        if epoch % args.state_epoch == 0 and global_rank == 0:
-            state.epoch = epoch + 1
-            save_state(checkpoint_dir, state)
 
     print('Finished training')
 

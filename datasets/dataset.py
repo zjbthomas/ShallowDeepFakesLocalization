@@ -1,6 +1,7 @@
 import random
 import numpy as np
 import cv2
+import os
 
 from torch.utils.data import Dataset
 
@@ -53,76 +54,50 @@ class FakeDataset(Dataset):
         self.edge_image_paths = []
         self.labels = []
         
-        self.save_path = 'cond_paths_file_' + str(id) + ('_train' if not val else '_val') + '.txt'
+        slurm_tmpdir = os.environ.get('SLURM_TMPDIR')
+        assert slurm_tmpdir is not None
 
-        if ('cond' not in paths_file):
-            distribution = dict()
-            n_max = 0
+        distribution = dict()
+        n_max = 0
 
-            with open(paths_file, 'r') as f:
-                lines = f.readlines()
-                for l in lines:
-                    parts = l.rstrip().split(' ')
-                    input_image_path = parts[0]
-                    mask_image_path = parts[1]
-                    edge_image_path = parts[2]
-                    label_str = parts[3]
+        with open(paths_file, 'r') as f:
+            lines = f.readlines()
+            for l in lines:
+                parts = l.rstrip().split(' ')
+                input_image_path = parts[0] if parts[0][0] == '/' else  slurm_tmpdir + '/' + parts[0]
+                mask_image_path = parts[1] if parts[1] == 'None' or parts[1][0] == '/' else slurm_tmpdir + '/' + parts[1]
+                edge_image_path = parts[2] if parts[2] == 'None' or parts[2][0] == '/' else slurm_tmpdir + '/' + parts[2]
+                label_str = parts[3]
 
-                    # add to distribution
-                    if (label_str not in distribution):
-                        distribution[label_str] = [(input_image_path, mask_image_path,edge_image_path)]
-                    else:
-                        distribution[label_str].append((input_image_path, mask_image_path,edge_image_path))
+                # add to distribution
+                if (label_str not in distribution):
+                    distribution[label_str] = [(input_image_path, mask_image_path,edge_image_path)]
+                else:
+                    distribution[label_str].append((input_image_path, mask_image_path,edge_image_path))
 
-                    if (len(distribution[label_str]) > n_max):
-                        n_max = len(distribution[label_str])
+                if (len(distribution[label_str]) > n_max):
+                    n_max = len(distribution[label_str])
 
-            self.sampling(distribution, n_max)
-
-            # save final 
-            if (global_rank == 0):
-                with open(self.save_path, 'w') as f:
-                    for i in range(len(self.input_image_paths)):
-                        f.write(self.input_image_paths[i] + ' ' + self.mask_image_paths[i] + ' ' + self.edge_image_paths[i] + ' ' + str(self.labels[i]) + '\n')
-
-                print('Final paths file (%s) for %s saved to %s' % (('train' if not val else 'val'), str(id), self.save_path))
-
-        else:
-            print('Read from previous saved paths file %s' % (paths_file))
-
-            with open(paths_file, 'r') as f:
-                lines = f.readlines()
-                for l in lines:
-                    parts = l.rstrip().split(' ')
-                    self.input_image_paths.append(parts[0])
-                    self.mask_image_paths.append(parts[1])
-                    self.edge_image_paths.append(parts[2])
-                    self.labels.append(int(parts[3]))
+        self.sampling(distribution, n_max)
 
         # ----------
         #  TODO: Transforms for data augmentation (more augmentations should be added)
         # ----------
-        self.transform_train = A.Compose([
-            A.Resize(self.image_size, self.image_size),
-            A.HorizontalFlip(),
-            A.VerticalFlip(),
-            ToTensorV2()
+        self.transform_post_img_mask = A.Compose([
+            A.Resize(self.image_size, self.image_size)
         ])
 
-        self.transform_train_edge = A.Compose([
+        self.transform_post_edge = A.Compose([
             A.Resize(self.image_size // 4, self.image_size // 4), # specially for edge mask, as the paper uses H/4 and W/4
+        ])
+
+        self.transform_train = A.ReplayCompose([
             A.HorizontalFlip(),
             A.VerticalFlip(),
             ToTensorV2()
         ])
 
         self.transform_val = A.Compose([
-            A.Resize(self.image_size, self.image_size),
-            ToTensorV2()
-        ])
-
-        self.transform_val_edge = A.Compose([
-            A.Resize(self.image_size // 4, self.image_size // 4), # specially for edge mask, as the paper uses H/4 and W/4
             ToTensorV2()
         ])
 
@@ -160,27 +135,23 @@ class FakeDataset(Dataset):
         # ----------
         # Apply transform (the same for both image and mask)
         # ----------
-        seed = np.random.randint(2147483647) # make a seed with numpy generator 
+        post_transformed_img = self.transform_post_img_mask(image=input)['image']
+        post_transformed_mask = self.transform_post_img_mask(image=mask)['image']
+        post_transformed_edge = self.transform_post_edge(image=edge)['image']
 
-        random.seed(seed)
         if (not self.val):
-            input = self.transform_train(image = input)['image']
+            input_data = self.transform_train(image=post_transformed_img)
+            mask = A.ReplayCompose.replay(input_data['replay'], image=post_transformed_mask)['image']
+            edge = A.ReplayCompose.replay(input_data['replay'], image=post_transformed_edge)['image']
+
+            input = input_data['image']
         else:
-            input = self.transform_val(image = input)['image']
+            input = self.transform_val(image=post_transformed_img)['image']
+            mask = self.transform_val(image=post_transformed_mask)['image']
+            edge = self.transform_val(image=post_transformed_edge)['image']
+
         input = input / 255.0
-
-        random.seed(seed)
-        if (not self.val):
-            mask = self.transform_train(image = mask)['image']
-        else:
-            mask = self.transform_val(image = mask)['image']
         mask = mask / 255.0
-
-        random.seed(seed)
-        if (not self.val):
-            edge = self.transform_train_edge(image = edge)['image']
-        else:
-            edge = self.transform_val_edge(image = edge)['image']
         edge = edge / 255.0
 
         return input, mask, edge, self.labels[item]

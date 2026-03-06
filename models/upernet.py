@@ -6,8 +6,11 @@ import torch.nn.functional as F
 
 from torch.cuda.amp import custom_fwd
 
-from utils.lib.nn import SynchronizedBatchNorm2d, PrRoIPool2D
-from . import resnet
+from timm.models.layers import DropPath
+from timm.layers import LayerNorm2d
+
+from .VSSD import build_model
+from .gcn_lib import Grapher, act_layer
 
 def conv3x3(in_planes, out_planes, stride=1, has_bias=False):
     "3x3 convolution with padding"
@@ -17,8 +20,8 @@ def conv3x3(in_planes, out_planes, stride=1, has_bias=False):
 def conv3x3_bn_relu(in_planes, out_planes, stride=1):
     return nn.Sequential(
             conv3x3(in_planes, out_planes, stride),
-            SynchronizedBatchNorm2d(out_planes),
-            nn.ReLU(inplace=True),
+            nn.SyncBatchNorm(out_planes),
+            nn.ReLU(inplace=False),
             )
 
 def rgb2gray(rgb):
@@ -57,25 +60,48 @@ class BayarConv2d(nn.Module):
         return x
 
 class EncoderDecoder(nn.Module):
-    def __init__(self, n_classes, img_size, bayar):
+    def __init__(self, n_classes, img_size, bayar, model_size, config, ckpt):
         super(EncoderDecoder, self).__init__()
 
         self.bayar = bayar
 
-        fpn_inplanes = (256, 512, 1024, 2048)
+        if (model_size == 'micro'):
+            fpn_inplanes = (48, 96, 192, 384) # Micro
+        elif (model_size == 'small' or model_size == 'tiny'):
+            fpn_inplanes = (64, 128, 256, 512) # Small, Tiny
+        elif (model_size == 'base'):
+            fpn_inplanes = (192, 384, 768, 768) # Base
+        else:
+            print("Unrecognized model size %s" % model_size)
 
-        self.encoder = Resnet(resnet.__dict__['resnet50'](pretrained=True))
+        self.encoder = build_model(config)
+
+        try:
+            _ckpt = torch.load(open(ckpt, "rb"), map_location=torch.device("cpu"))
+            print(f"Successfully load ckpt {ckpt}")
+            incompatibleKeys = self.encoder.load_state_dict(_ckpt["model"], strict=False)
+            print(incompatibleKeys)        
+        except Exception as e:
+            print(f"Failed loading checkpoint form {ckpt}: {e}")        
 
         self.decoder = UPerNet(n_classes=n_classes,
                 img_size=img_size,
-                fc_dim=2048,
+                fc_dim=fpn_inplanes[-1],
                 use_softmax=False,
                 fpn_dim=256,
                 fpn_inplanes=fpn_inplanes)
 
         if (self.bayar):
             self.bayar_conv = BayarConv2d(in_channels=1, out_channels=3, padding=2)
-            self.noise_encoder = Resnet(resnet.__dict__['resnet50'](pretrained=True))
+            self.noise_encoder = build_model(config)
+
+            try:
+                _ckpt = torch.load(open(ckpt, "rb"), map_location=torch.device("cpu"))
+                print(f"Successfully load ckpt {ckpt}")
+                incompatibleKeys = self.noise_encoder.load_state_dict(_ckpt["model"], strict=False)
+                print(incompatibleKeys)        
+            except Exception as e:
+                print(f"Failed loading checkpoint form {ckpt}: {e}")   
 
             self.convs = []
             for fpn in fpn_inplanes:
@@ -84,12 +110,12 @@ class EncoderDecoder(nn.Module):
             self.convs = nn.ModuleList(self.convs)
 
     @custom_fwd(cast_inputs=torch.float32)
-    def forward(self, img):
-        fea_img = self.encoder(img, return_feature_maps=True)
+    def forward(self, img, gt=None):
+        fea_img = self.encoder(img)
 
         if (self.bayar):
             noise = self.bayar_conv(rgb2gray(img))
-            fea_noise = self.noise_encoder(noise, return_feature_maps=True)
+            fea_noise = self.noise_encoder(noise)
 
             x = []
             for i, conv in enumerate(self.convs):
@@ -97,45 +123,39 @@ class EncoderDecoder(nn.Module):
         else:
             x = fea_img
 
-        out_cls, out_seg = self.decoder(x)
-        return out_cls, out_seg
+        out_cls, out_seg, loss = self.decoder(x, gt)
+        return out_cls, out_seg, loss
 
-class Resnet(nn.Module):
-    def __init__(self, orig_resnet):
-        super(Resnet, self).__init__()
+class FFN(nn.Module):
+    def __init__(self, is_shortcut, in_features, hidden_features=None, out_features=None, act='relu', drop_path=0.0):
+        super().__init__()
 
-        # take pretrained resnet, except AvgPool and FC
-        self.conv1 = orig_resnet.conv1
-        self.bn1 = orig_resnet.bn1
-        self.relu1 = orig_resnet.relu1
-        self.conv2 = orig_resnet.conv2
-        self.bn2 = orig_resnet.bn2
-        self.relu2 = orig_resnet.relu2
-        self.conv3 = orig_resnet.conv3
-        self.bn3 = orig_resnet.bn3
-        self.relu3 = orig_resnet.relu3
-        self.maxpool = orig_resnet.maxpool
-        self.layer1 = orig_resnet.layer1
-        self.layer2 = orig_resnet.layer2
-        self.layer3 = orig_resnet.layer3
-        self.layer4 = orig_resnet.layer4
+        self.is_shortcut = is_shortcut
 
-    def forward(self, x, return_feature_maps=False):
-        conv_out = []
+        out_features = out_features or in_features
+        hidden_features = hidden_features or in_features
+        self.fc1 = nn.Sequential(
+            nn.Conv2d(in_features, hidden_features, 1, stride=1, padding=0),
+            nn.BatchNorm2d(hidden_features),
+        )
+        self.act = act_layer(act)
+        self.fc2 = nn.Sequential(
+            nn.Conv2d(hidden_features, out_features, 1, stride=1, padding=0),
+            nn.BatchNorm2d(out_features),
+        )
+        self.drop_path = DropPath(drop_path) if drop_path > 0. else nn.Identity()
 
-        x = self.relu1(self.bn1(self.conv1(x)))
-        x = self.relu2(self.bn2(self.conv2(x)))
-        x = self.relu3(self.bn3(self.conv3(x)))
-        x = self.maxpool(x)
+    def forward(self, x):
+        shortcut = x
+        x = self.fc1(x)
+        x = self.act(x)
+        x = self.fc2(x)
 
-        x = self.layer1(x); conv_out.append(x);
-        x = self.layer2(x); conv_out.append(x);
-        x = self.layer3(x); conv_out.append(x);
-        x = self.layer4(x); conv_out.append(x);
-
-        if return_feature_maps:
-            return conv_out
-        return [x]
+        if self.is_shortcut:
+            x = self.drop_path(x) + shortcut
+        else:
+            x = self.drop_path(x)
+        return x
 
 class UPerNet(nn.Module):
     def __init__(self, n_classes, img_size, fc_dim=4096,
@@ -152,11 +172,11 @@ class UPerNet(nn.Module):
 
         for scale in pool_scales:
             # we use the feature map size instead of input image size, so down_scale = 1.0
-            self.ppm_pooling.append(PrRoIPool2D(scale, scale, 1.))
+            self.ppm_pooling.append(nn.AdaptiveAvgPool2d(scale)) # https://github.com/open-mmlab/mmsegmentation/blob/master/mmseg/models/decode_heads/psp_head.py
             self.ppm_conv.append(nn.Sequential(
                 nn.Conv2d(fc_dim, 512, kernel_size=1, bias=False),
-                SynchronizedBatchNorm2d(512),
-                nn.ReLU(inplace=True)
+                nn.SyncBatchNorm(512),
+                nn.ReLU(inplace=False)
             ))
         self.ppm_pooling = nn.ModuleList(self.ppm_pooling)
         self.ppm_conv = nn.ModuleList(self.ppm_conv)
@@ -167,19 +187,54 @@ class UPerNet(nn.Module):
         for fpn_inplane in fpn_inplanes[:-1]: # skip the top layer
             self.fpn_in.append(nn.Sequential(
                 nn.Conv2d(fpn_inplane, fpn_dim, kernel_size=1, bias=False),
-                SynchronizedBatchNorm2d(fpn_dim),
-                nn.ReLU(inplace=True)
+                nn.SyncBatchNorm(fpn_dim),
+                nn.ReLU(inplace=False)
             ))
         self.fpn_in = nn.ModuleList(self.fpn_in)
 
+        self.upsample = []
+        for i in range(len(fpn_inplanes) - 1): # skip the last layer
+            self.upsample.append(nn.Sequential(
+                nn.Conv2d(fpn_dim, 4 * fpn_dim, 3, 1, 1),
+                nn.PixelShuffle(2),
+            ))
+        self.upsample = nn.ModuleList(self.upsample)
+
+        # grapher
+        reduce_ratios = [4,2,1,1]
+        HW = (img_size // 4) * (img_size // 4)
+
+        self.fpn_grapher_pre = []
+        self.fpn_grapher = []
+        self.fpn_grapher_post = []
+        for ratio in reduce_ratios[:-1]: # skip the top layer
+            self.fpn_grapher_pre.append(nn.Sequential(
+                nn.Conv2d(fpn_dim, fpn_dim, 1, stride=1, padding=0),
+                LayerNorm2d(fpn_dim)
+            ))
+
+            self.fpn_grapher.append(
+                Grapher(fpn_dim, 9, 1, 'mr', 'gelu', 'batch',
+                                    True, False, 0.2, ratio, n=HW, drop_path=0.2, relative_pos=True)
+            )
+
+            self.fpn_grapher_post.append(
+                FFN(True, fpn_dim, fpn_dim * 4, act='gelu', drop_path=0.2)
+            )
+
+            HW = HW // 4
+
+        self.fpn_grapher_pre = nn.ModuleList(self.fpn_grapher_pre)
+        self.fpn_grapher = nn.ModuleList(self.fpn_grapher)
+        self.fpn_grapher_post = nn.ModuleList(self.fpn_grapher_post)
+
+        # output
         self.fpn_out = []
         for i in range(len(fpn_inplanes) - 1): # skip the top layer
             self.fpn_out.append(nn.Sequential(
                 conv3x3_bn_relu(fpn_dim, fpn_dim, 1),
             ))
         self.fpn_out = nn.ModuleList(self.fpn_out)
-
-        self.conv_fusion = conv3x3_bn_relu(len(fpn_inplanes) * fpn_dim, fpn_dim, 1)
 
         self.n_classes = n_classes
 
@@ -190,27 +245,35 @@ class UPerNet(nn.Module):
             nn.Conv2d(fpn_dim, self.n_classes, kernel_size=1, bias=True)
         )
 
-
         # input: FPN_2 (P2), input_dim: fpn_dim
+        num_feat = 64
         self.seg_head = nn.Sequential(
-            conv3x3_bn_relu(fpn_dim, fpn_dim, 1),
-            nn.Conv2d(fpn_dim, self.n_classes, kernel_size=1, bias=True)
+            # conv_before_upsample
+            nn.Conv2d(fpn_dim, num_feat, 3, 1, 1),
+            nn.LeakyReLU(inplace=True),
+            # upsample with upscale 4
+            nn.Conv2d(num_feat, 4 * num_feat, 3, 1, 1),
+            nn.PixelShuffle(2),
+            nn.Conv2d(num_feat, 4 * num_feat, 3, 1, 1),
+            nn.PixelShuffle(2),
+            # conv_last
+            nn.Conv2d(num_feat, self.n_classes, 3, 1, 1)
         )
 
     @custom_fwd(cast_inputs=torch.float32)
-    def forward(self, conv_out):
+    def forward(self, conv_out, gt=None):
 
         conv5 = conv_out[-1]
         input_size = conv5.size()
-        ppm_out = [conv5]
-        roi = [] # fake rois, just used for pooling
-        for i in range(input_size[0]): # batch size
-            roi.append(torch.Tensor([i, 0, 0, input_size[3], input_size[2]]).view(1, -1)) # b, x0, y0, x1, y1
-        roi = torch.cat(roi, dim=0).type_as(conv5)
+        # ppm_out = [conv5]
+        # roi = [] # fake rois, just used for pooling
+        # for i in range(input_size[0]): # batch size
+        #     roi.append(torch.Tensor([i, 0, 0, input_size[3], input_size[2]]).view(1, -1)) # b, x0, y0, x1, y1
+        # roi = torch.cat(roi, dim=0).type_as(conv5)
         ppm_out = [conv5]
         for pool_scale, pool_conv in zip(self.ppm_pooling, self.ppm_conv):
             ppm_out.append(pool_conv(F.interpolate(
-                pool_scale(conv5, roi.detach()),
+                pool_scale(conv5),
                 (input_size[2], input_size[3]),
                 mode='bilinear', align_corners=False)))
         ppm_out = torch.cat(ppm_out, 1)
@@ -219,18 +282,24 @@ class UPerNet(nn.Module):
         out_cls = self.cls_head(f).squeeze(3).squeeze(2)
 
         fpn_feature_list = [f]
+        loss = 0.0
         for i in reversed(range(len(conv_out) - 1)):
+            # lateral branch
             conv_x = conv_out[i]
-            conv_x = self.fpn_in[i](conv_x) # lateral branch
+            conv_x = self.fpn_in[i](conv_x) 
 
-            f = F.interpolate(
-                f, size=conv_x.size()[2:], mode='bilinear', align_corners=False) # top-down branch
+            # top-down branch
+            f = self.upsample[i](f) 
             f = conv_x + f
 
+            f = self.fpn_grapher_pre[i](f) 
+            f, l = self.fpn_grapher[i](f, gt)
+            f = self.fpn_grapher_post[i](f)
+
             fpn_feature_list.append(self.fpn_out[i](f))
+            loss += l
         fpn_feature_list.reverse() # [P2 - P5]
 
         out_seg = self.seg_head(fpn_feature_list[0])
-        out_seg = F.interpolate(out_seg, size=self.img_size, mode='bilinear', align_corners=False)
 
-        return out_cls, out_seg
+        return out_cls, out_seg, loss

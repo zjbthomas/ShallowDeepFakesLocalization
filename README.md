@@ -1,6 +1,6 @@
-# Shallow- and Deep-fake Image Manipulation Localization Using Deep Learning
+# Shallow- and Deep-fake Image Manipulation Localization Using Vision Mamba and Guided Graph Neural Network
 
-This is the repository for paper [Shallow- and Deep-fake Image Manipulation Localization Using Deep Learning]() accepted to ICNC 2023.
+This is the repository for paper [Shallow- and Deep-fake Image Manipulation Localization Using Vision Mamba and Guided Graph Neural Network](https://arxiv.org/abs/2601.02566), a journal extention to [Shallow- and Deep-fake Image Manipulation Localization Using Deep Learning](https://ieeexplore.ieee.org/document/10074246).
 
 ![](./github/network.png)
 
@@ -8,7 +8,7 @@ This is the repository for paper [Shallow- and Deep-fake Image Manipulation Loca
 
 ### Deepfakes
 
-The deepfake dataset we constructed in Section II.C of our paper can be downloaded [here](https://www.dropbox.com/s/o5410tl5v4vxsth/ICNC2023-Deepfakes.tar.xz?dl=0).
+The deepfake dataset we constructed in Section V.A of our paper can be downloaded [here](https://1drv.ms/u/c/2ca1c92474df2856/IQByRz0fIzcLRYuJ7tn_bJjAAe39oIqCt9-yxccFHHwNWwQ?e=cIYMjU).
 
 ### Shallowfakes
 
@@ -22,7 +22,7 @@ Shallowfake dataset used in our paper can be downloaded individually via the fol
 
 ### Train/Val/Test Subsets
 
-The way (file paths) of how we split the datasets into train/val/test subsets can be downloaded [here](https://www.dropbox.com/s/opjpz9hoy5xm4um/paths.zip?dl=0).
+The way (file paths) of how we split the datasets into train/val/test subsets can be downloaded [here](https://1drv.ms/u/c/2ca1c92474df2856/IQA_aiMfqaHNR6-Hx6cgQHiWAQfCxTTgp2sNnDU7kspzEb0?e=YUDqEi).
 
 The format of each line in these files is as the following. For authentic images, `/path/to/mask.png` and `/path/to/egde.png` are set to string `None`. We use digit `0` to represent authentic images, and `1` to represent manipulated images.
 
@@ -30,27 +30,10 @@ The format of each line in these files is as the following. For authentic images
 /path/to/image.png /path/to/mask.png /path/to/egde.png 0/1
 ```
 
-## Usage
+## Checkpoints
 
-### Training
+Our trained model can be found [here](https://1drv.ms/u/c/2ca1c92474df2856/IQCoXQLuoN-ITpSB4nd1T6llARcl80A5Xgcm1J4xxHqMpBs?e=liUM98).
 
-Run the following code to train the network.
+## ONNX
 
-For the option `--model`, to reproduce experiments in Table III of our paper:
-
-- Use `mvssnet` for experiments 1/2/3;
-- Use `upernet` for experiments 4/5/6;
-- Use `ours` for experiments 7/8/9.
-
-```
-python -u train_torch.py --paths_file /path/to/train.txt --val_paths_file /path/to/val.txt --model {mvssnet, upernet, ours}
-```
-
-### Testing
-
-Run the following code to evaluate the network.
-
-Trained models for experiments in Table III of our paper can be found in the following links: [1](https://www.dropbox.com/s/jov5nsj47pyfv16/1.pth?dl=0) | [2](https://www.dropbox.com/s/w9eviamadmc0feh/2.pth?dl=0) | [3](https://www.dropbox.com/s/4pq92dmjzepi0uk/3.pth?dl=0) | [4](https://www.dropbox.com/s/i9eakxvww8vsbh7/4.pth?dl=0) | [5](https://www.dropbox.com/s/0jx8pxq1aksir18/5.pth?dl=0) | [6](https://www.dropbox.com/s/adsvglkcwv6ttnj/6.pth?dl=0) | [7](https://www.dropbox.com/s/nr81w432k9llztc/7.pth?dl=0) | [8](https://www.dropbox.com/s/g2n58undkom78tb/8.pth?dl=0) | [9](https://www.dropbox.com/s/zzk4eump5xfbqmz/9.pth?dl=0).
-```
-python -u evaluate.py --paths_file /path/to/test.txt --load_path /path/to/trained/model.path --model {mvssnet, upernet, ours}
-```
+An ONNX version of our trained model can be found [here](https://1drv.ms/u/c/2ca1c92474df2856/IQAQcgHYzwspT5J8p0xRXSqxAbme5TNOkCNlCO3HI1aCcDE?e=CGUrfh), with inference script [here](./onnx/onnx_infer.py).

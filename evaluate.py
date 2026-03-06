@@ -15,6 +15,7 @@ import torchvision.transforms as transforms
 import albumentations as A
 from albumentations.pytorch import ToTensorV2
 
+from config import get_config
 from models.mvssnet import get_mvss
 from models.upernet import EncoderDecoder
 
@@ -57,7 +58,13 @@ def calculate_img_score(pd, gt):
     sen = true_pos / (true_pos + false_neg + 1e-6)
     spe = true_neg / (true_neg + false_pos + 1e-6)
     f1 = 2 * sen * spe / (sen + spe + 1e-6)
-    return acc, sen, spe, f1, true_pos, true_neg, false_pos, false_neg
+
+    # added due to https://github.com/dong03/MVSS-Net/issues/30
+    precision = true_pos / (true_pos + false_pos + 1e-6)
+    recall = true_pos / (true_pos + false_neg + 1e-6)
+    f1_correct = 2 * precision * recall / (precision + recall + 1e-6)
+
+    return acc, sen, spe, f1, true_pos, true_neg, false_pos, false_neg, f1_correct, precision, recall
 
 def save_cm(y_true, y_pred, save_path):
     plt.figure()
@@ -103,6 +110,9 @@ def parse_args():
     parser.add_argument("--paths_file", type=str, default="/eval_files.txt", help="path to the file with input paths") # each line of this file should contain "/path/to/image.ext /path/to/mask.ext /path/to/edge.ext 1 (for fake)/0 (for real)"; for real image.ext, set /path/to/mask.ext and /path/to/edge.ext as a string None
     parser.add_argument('--threshold', type=float, default=0.5)
     parser.add_argument('--model', default='ours', choices=['mvssnet', 'upernet', 'ours'], help='model selection')
+    parser.add_argument('--vssd_size', choices=['micro', 'tiny', 'small', 'base'], help='model selection')
+    parser.add_argument('--vssd_config', type=str, help='config for VSSD')
+    parser.add_argument('--vssd_ckpt', type=str, help='ckpt for VSSD')
     parser.add_argument('--load_path', type=str, help='path to the pretrained model', default="ckpt/mvssnet.pth")
     parser.add_argument("--image_size", type=int, default=512, help="size of the images for prediction")
     parser.add_argument("--subsets", nargs='+', type=str, help="evaluation on certain subsets")
@@ -115,6 +125,8 @@ if __name__ == '__main__':
     if (args.subsets is None):
         args.subsets = []
 
+    print(args)
+
     # load model
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -126,9 +138,9 @@ if __name__ == '__main__':
                             n_input=3,
                             ).cuda()
     elif (args.model == 'upernet'):
-        model = EncoderDecoder(n_classes=1, img_size=args.image_size, bayar=False).cuda()
+        model = EncoderDecoder(n_classes=1, img_size=args.image_size, bayar=False, model_size=args.vssd_size, config=get_config(args.vssd_config), ckpt=args.vssd_ckpt).cuda()
     elif (args.model == 'ours'):
-        model = EncoderDecoder(n_classes=1, img_size=args.image_size, bayar=True).cuda()
+        model = EncoderDecoder(n_classes=1, img_size=args.image_size, bayar=True, model_size=args.vssd_size, config=get_config(args.vssd_config), ckpt=args.vssd_ckpt).cuda()
     else:
         print("Unrecognized model %s" % args.model)
 
@@ -283,10 +295,14 @@ if __name__ == '__main__':
         meanf1 = np.mean(f1s[i][0] + f1s[i][1])
         print("threshold %.4f, pixel-f1%s: %.4f" % (args.threshold, (' (' + ''.join(args.subsets[i]) + ')' if i != len(args.subsets) else ''), meanf1))
 
-        acc, sen, spe, f1_imglevel, tp, tn, fp, fn = calculate_img_score(y_pred, y_true)
+        acc, sen, spe, f1_imglevel, tp, tn, fp, fn, f1_imglevel_correct, precision, recall = calculate_img_score(y_pred, y_true)
         print("threshold %.4f, img level acc%s: %.4f sen: %.4f  spe: %.4f  f1: %.4f auc: %.4f"
             % (args.threshold, (' (' + ''.join(args.subsets[i]) + ')' if i != len(args.subsets) else ''), acc, sen, spe, f1_imglevel, img_auc))
         print("threshold %.4f, combine f1%s: %.4f" % (args.threshold, (' (' + ''.join(args.subsets[i]) + ')' if i != len(args.subsets) else ''), 2*meanf1*f1_imglevel/(f1_imglevel+meanf1+1e-6)))
+
+        print("threshold %.4f, img level acc %s (corrected): %.4f precision: %.4f  recall: %.4f  f1: %.4f auc: %.4f"
+            % (args.threshold, (' (' + ''.join(args.subsets[i]) + ')' if i != len(args.subsets) else ''), acc, precision, recall, f1_imglevel_correct, img_auc))
+        print("threshold %.4f, combine f1%s (corrected): %.4f" % (args.threshold, (' (' + ''.join(args.subsets[i]) + ')' if i != len(args.subsets) else ''), 2*meanf1*f1_imglevel_correct/(f1_imglevel_correct+meanf1+1e-6)))
 
         # confusion matrix
         save_path = os.path.join(args.out_dir, 'cm%s_%.4f.png' % (('_' + ''.join(args.subsets[i]) if i != len(args.subsets) else ''), args.threshold))
